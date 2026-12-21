@@ -144,7 +144,7 @@ class ProjectState:
                 "videos": [
                     {
                         "id": v["id"],
-                        "name": os.path.basename(v["path"]),
+                        "name": v.get("name") or os.path.basename(v["path"]),
                         "duration": v["duration"],
                         "segments": v["segments"],
                     }
@@ -406,6 +406,7 @@ def api_upload():
                 continue
             state.videos.append({
                 "id": uuid.uuid4().hex,
+                "name": filename,
                 "path": dest,
                 "duration": duration,
                 "segments": [{"start": 0.0, "end": duration, "keep": True, "mute": False}],
@@ -508,11 +509,51 @@ def api_keep_only():
     return jsonify(state.to_json())
 
 
+@app.route("/api/join", methods=["POST"])
+def api_join():
+    """Secilen bolumu bir onceki bolumle birlestirir (kesimi kaldirir)."""
+    video_id = request.json.get("id")
+    seg_index = int(request.json.get("seg_index"))
+    with state.lock:
+        video = state.find(video_id)
+        if not video or not (1 <= seg_index < len(video["segments"])):
+            return jsonify({"ok": False, "error": "segment bulunamadi"}), 404
+        segs = video["segments"]
+        segs[seg_index - 1]["end"] = segs[seg_index]["end"]
+        del segs[seg_index]
+    return jsonify(state.to_json())
+
+
+@app.route("/api/make_preview", methods=["POST"])
+def api_make_preview():
+    """Tarayicinin oynatamadigi videolar (HEVC, MKV vb.) icin hafif bir
+    onizleme kopyasi uretir. Birlestirme yine orijinal dosyadan yapilir."""
+    video_id = request.json.get("id")
+    video = state.find(video_id)
+    if not video:
+        return jsonify({"ok": False, "error": "video bulunamadi"}), 404
+    if video.get("preview") and os.path.isfile(video["preview"]):
+        return jsonify({"ok": True})
+    out = os.path.join(UPLOAD_DIR, f"preview_{uuid.uuid4().hex}.mp4")
+    cmd = [FFMPEG, "-y", "-i", video["path"],
+           "-vf", "scale=-2:'min(480,ih)'",
+           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        return jsonify({"ok": False, "error": result.stderr[-300:]}), 500
+    video["preview"] = out
+    return jsonify({"ok": True})
+
+
 @app.route("/video/<video_id>")
 def video_stream(video_id):
     video = state.find(video_id)
     if not video:
         return "Bulunamadi", 404
+    preview = video.get("preview")
+    if preview and os.path.isfile(preview):
+        return send_file(preview, conditional=True)
     return send_file(video["path"], conditional=True)
 
 
@@ -578,356 +619,380 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <title>Video Studio</title>
 <style>
-  :root { --bg:#1e1e24; --panel:#2a2a33; --accent:#5b8cff; --danger:#e0555f; --text:#eee; --muted:#9a9aa5; }
-  * { box-sizing: border-box; }
-  body { margin:0; font-family: Segoe UI, Arial, sans-serif; background:var(--bg); color:var(--text); }
-  header { padding:10px 16px; background:#17171c; display:flex; align-items:center; gap:12px; }
-  header h1 { font-size:16px; margin:0; font-weight:600; }
-  .layout { display:flex; height: calc(100vh - 46px); }
-  .sidebar { width:280px; background:var(--panel); padding:10px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
-  .sidebar .btnrow { display:flex; flex-wrap:wrap; gap:6px; }
-  button { background:#3a3a45; color:var(--text); border:none; border-radius:6px; padding:7px 10px; cursor:pointer; font-size:12.5px; }
-  button:hover { background:#46465500; filter:brightness(1.2); }
+  :root { --bg:#16161b; --panel:#22222a; --panel2:#2c2c36; --accent:#5b8cff; --danger:#e0555f; --ok:#3f8f46; --text:#eee; --muted:#9a9aa5; --gold:#ffd24d; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { font-family: Segoe UI, Arial, sans-serif; background:var(--bg); color:var(--text); display:flex; flex-direction:column; overflow:hidden; }
+  header { padding:8px 16px; background:#101014; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0; font-weight:600; }
+  .keys { display:flex; gap:12px; flex-wrap:wrap; font-size:12px; color:var(--muted); }
+  kbd { background:#33333d; border:1px solid #4a4a58; border-bottom-width:2px; border-radius:4px; padding:1px 6px; font-size:11.5px; color:var(--text); font-family:inherit; }
+  .app { flex:1; display:flex; min-height:0; }
+  .sidebar { width:250px; background:var(--panel); padding:10px; display:flex; flex-direction:column; gap:8px; overflow:hidden; }
+  .btnrow { display:flex; flex-wrap:wrap; gap:6px; }
+  button { background:#3a3a46; color:var(--text); border:none; border-radius:6px; padding:7px 11px; cursor:pointer; font-size:12.5px; font-family:inherit; }
+  button:hover { filter:brightness(1.25); }
+  button:disabled { opacity:.4; cursor:default; }
   button.primary { background:var(--accent); }
   button.danger { background:var(--danger); }
-  ul#videoList { list-style:none; padding:0; margin:8px 0; flex:1; overflow-y:auto; }
-  ul#videoList li { padding:8px; border-radius:6px; margin-bottom:4px; background:#33333d; cursor:pointer; font-size:12.5px; display:flex; justify-content:space-between; align-items:center; gap:6px; }
-  ul#videoList li.active { outline: 2px solid var(--accent); }
-  .main { flex:1; display:flex; flex-direction:column; padding:16px; gap:12px; overflow-y:auto; }
-  video { width:100%; max-height:50vh; background:black; border-radius:8px; }
-  .timeline-wrap { background:var(--panel); border-radius:8px; padding:12px; }
-  .timeline { position:relative; height:60px; background:#111; border-radius:6px; overflow:hidden; }
-  .seg { position:absolute; top:0; bottom:0; border-right:2px solid var(--bg); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:11px; }
-  .seg.keep { background:#3d6b3f; }
-  .seg.removed { background:#5a2a2e; text-decoration:line-through; opacity:0.6; }
-  .seg.sel { outline:2px solid #ffd24d; outline-offset:-2px; z-index:3; }
-  .segrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:6px 8px; border-radius:6px; background:#33333d; margin-top:6px; font-size:12.5px; }
-  .segrow.sel { outline:2px solid #ffd24d; }
-  .segrow .tag { padding:2px 6px; border-radius:4px; font-size:11px; }
-  .tag.keep { background:#3d6b3f; } .tag.removed { background:#5a2a2e; } .tag.mute { background:#6b5a2a; }
-  .splitbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-top:10px; }
-  .splitbar input { background:#17171c; color:var(--text); border:1px solid #444; border-radius:6px; padding:6px 8px; width:140px; }
-  .playhead { position:absolute; top:0; bottom:0; width:2px; background:#ffd24d; z-index:5; }
-  .hint { color:var(--muted); font-size:12px; }
-  .statusbar { padding:8px 12px; background:#17171c; font-size:12.5px; color:var(--muted); }
-  .empty { color:var(--muted); padding:24px; text-align:center; }
-  .dropzone { border:2px dashed #555; border-radius:8px; padding:14px 8px; text-align:center; font-size:12px; color:var(--muted); transition: all .15s; }
-  .dropzone.dragover { border-color:var(--accent); color:var(--text); background:#2a2a4a; }
+  button.big { font-size:14px; padding:9px 18px; font-weight:600; }
+  .dropzone { border:2px dashed #55556a; border-radius:8px; padding:12px 8px; text-align:center; font-size:12px; color:var(--muted); }
+  .dropzone.dragover { border-color:var(--accent); color:var(--text); background:#26264a; }
+  ul#videoList { list-style:none; padding:0; margin:0; flex:1; overflow-y:auto; min-height:0; }
+  ul#videoList li { padding:8px; border-radius:6px; margin-bottom:5px; background:var(--panel2); cursor:pointer; font-size:12.5px; }
+  ul#videoList li.active { outline:2px solid var(--accent); }
+  ul#videoList .name { word-break:break-all; }
+  ul#videoList small { color:var(--muted); }
+  ul#videoList .mini { margin-top:6px; display:flex; gap:4px; }
+  ul#videoList .mini button { padding:3px 8px; font-size:11.5px; }
+  main { flex:1; min-width:0; display:flex; flex-direction:column; padding:12px; gap:10px; min-height:0; }
+  .stage { flex:1; min-height:160px; background:#000; border-radius:8px; position:relative; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  video { max-width:100%; max-height:100%; width:100%; height:100%; object-fit:contain; cursor:pointer; }
+  .overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:20px; color:var(--muted); font-size:14px; pointer-events:none; }
+  .transport { display:flex; align-items:center; gap:8px; flex-wrap:wrap; background:var(--panel); border-radius:8px; padding:8px 10px; }
+  .time { font-variant-numeric:tabular-nums; font-size:14px; min-width:120px; }
+  .transport .sp { flex:1; }
+  .transport select, .transport input[type=text] { background:#101014; color:var(--text); border:1px solid #444; border-radius:6px; padding:6px 8px; font-size:12.5px; }
+  .transport input[type=text] { width:120px; }
+  .timeline-wrap { background:var(--panel); border-radius:8px; padding:10px 12px 12px; }
+  .ruler { position:relative; height:18px; font-size:10.5px; color:var(--muted); user-select:none; }
+  .ruler span { position:absolute; top:0; transform:translateX(-50%); white-space:nowrap; }
+  .ruler i { position:absolute; bottom:0; width:1px; height:5px; background:#555; }
+  .timeline { position:relative; height:64px; background:#0c0c10; border-radius:6px; cursor:pointer; user-select:none; }
+  .segs { position:absolute; inset:0; border-radius:6px; overflow:hidden; }
+  .seg { position:absolute; top:0; bottom:0; border-right:2px solid var(--gold); display:flex; align-items:center; justify-content:center; font-size:12px; color:#fff; overflow:hidden; white-space:nowrap; }
+  .seg:last-child { border-right:none; }
+  .seg.keep { background:#2f6a36; }
+  .seg.removed { background:repeating-linear-gradient(45deg,#4a2226,#4a2226 8px,#3a191d 8px,#3a191d 16px); opacity:.85; }
+  .seg.current { box-shadow: inset 0 0 0 2px rgba(255,255,255,.55); }
+  .playhead { position:absolute; top:-4px; bottom:-4px; width:2px; background:var(--gold); pointer-events:none; z-index:6; }
+  .playhead::before { content:''; position:absolute; top:0; left:-6px; border:7px solid transparent; border-top:9px solid var(--gold); border-bottom:0; }
+  .current-panel { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:10px; font-size:13px; }
+  .tag { padding:2px 8px; border-radius:10px; font-size:11.5px; }
+  .tag.keep { background:#2f6a36; } .tag.removed { background:#7a2c33; } .tag.mute { background:#7a6a2c; }
+  .seglist { max-height:130px; overflow-y:auto; margin-top:8px; }
+  .segrow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:5px 8px; border-radius:6px; background:var(--panel2); margin-bottom:4px; font-size:12.5px; }
+  .segrow.current { outline:2px solid var(--gold); }
+  .segrow button { padding:3px 8px; font-size:11.5px; }
+  .check { font-size:12.5px; color:var(--muted); display:flex; align-items:center; gap:5px; }
+  .statusbar { padding:7px 14px; background:#101014; font-size:12.5px; color:var(--muted); }
 </style>
 </head>
 <body>
 <header>
   <h1>🎬 Video Studio</h1>
-  <span class="hint">Video sec &rarr; <b>S</b> ile ya da saniye yazarak kes &rarr; parcayi sil / sesini kapat &rarr; Birlestir</span>
+  <div class="keys">
+    <span><kbd>Boşluk</kbd> oynat / durdur</span>
+    <span><kbd>S</kbd> bulunduğun yerden kes</span>
+    <span><kbd>←</kbd><kbd>→</kbd> 1 sn geri / ileri</span>
+    <span><kbd>,</kbd><kbd>.</kbd> tek kare</span>
+    <span><kbd>Del</kbd> bölümü sil / geri al</span>
+    <span><kbd>M</kbd> bölümün sesini kapat / aç</span>
+  </div>
 </header>
-<div class="layout">
+<div class="app">
   <div class="sidebar">
     <div class="btnrow">
       <button class="primary" onclick="addFiles()">+ Video Ekle</button>
-      <button onclick="sortBy('name')">Isme Gore Sirala</button>
-      <button onclick="sortBy('date')">Tarihe Gore Sirala</button>
+      <button onclick="sortBy('name')">İsme göre</button>
+      <button onclick="sortBy('date')">Tarihe göre</button>
     </div>
-    <div id="dropZone" class="dropzone">Videolari buraya surukleyip birakabilirsin</div>
+    <div id="dropZone" class="dropzone">Videoları buraya sürükleyip bırak</div>
     <ul id="videoList"></ul>
     <div class="btnrow">
-      <button onclick="checkCompat()">Uyumlulugu Kontrol Et</button>
-      <button class="primary" onclick="mergeAll()">Birlestir...</button>
+      <button onclick="checkCompat()">Uyumluluğu kontrol et</button>
+      <button class="primary big" onclick="mergeAll()">Birleştir…</button>
     </div>
   </div>
-  <div class="main">
-    <div id="playerArea">
-      <div class="empty">Once sol taraftan bir video ekleyip listeden secin.</div>
+  <main>
+    <div class="stage">
+      <video id="player" playsinline preload="auto"></video>
+      <div class="overlay" id="overlay">Soldan bir video ekle ve listeden seç.</div>
     </div>
-  </div>
+    <div class="transport">
+      <button class="primary big" id="playBtn" onclick="togglePlay()" disabled>▶ Oynat</button>
+      <button onclick="seekBy(-1)" title="1 saniye geri (←)">⏪ 1sn</button>
+      <button onclick="seekBy(1)" title="1 saniye ileri (→)">1sn ⏩</button>
+      <span class="time" id="timeLabel">0:00.0 / 0:00.0</span>
+      <select id="speed" onchange="player.playbackRate=parseFloat(this.value)">
+        <option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="1.5">1.5x</option><option value="2">2x</option>
+      </select>
+      <label class="check"><input type="checkbox" id="skipRemoved" checked> Silinenleri atla</label>
+      <span class="sp"></span>
+      <input type="text" id="splitTime" placeholder="45 veya 1:30">
+      <button onclick="splitFromInput()">Bu saniyede kes</button>
+      <button class="primary big" id="cutBtn" onclick="cutNow()" disabled>✂ Kes (S)</button>
+    </div>
+    <div class="timeline-wrap">
+      <div class="ruler" id="ruler"></div>
+      <div class="timeline" id="tl">
+        <div class="segs" id="segs"></div>
+        <div class="playhead" id="playhead" style="left:0"></div>
+      </div>
+      <div class="current-panel" id="currentPanel"></div>
+      <div class="seglist" id="segList"></div>
+    </div>
+  </main>
 </div>
-<div class="statusbar" id="statusbar">Hazir.</div>
+<div class="statusbar" id="statusbar">Hazır.</div>
 
 <script>
 let currentState = { videos: [], status: {} };
-let activeId = null;
+let activeId = null, loadedId = null, lastIdx = -1;
+const player = document.getElementById('player');
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const triedProxy = new Set();
 
-async function refresh() {
-  const res = await fetch('/api/state');
-  currentState = await res.json();
-  renderList();
-  renderPlayer();
-  renderStatus();
-}
-
-function renderStatus() {
-  const s = currentState.status || {};
-  document.getElementById('statusbar').textContent = s.message || (s.busy ? 'Islem yapiliyor...' : 'Hazir.');
-}
-
-function renderList() {
-  const ul = document.getElementById('videoList');
-  ul.innerHTML = '';
-  currentState.videos.forEach(v => {
-    const li = document.createElement('li');
-    li.className = v.id === activeId ? 'active' : '';
-    const kept = v.segments.filter(s => s.keep).length;
-    li.innerHTML = `<span onclick="selectVideo('${v.id}')" style="flex:1">${v.name}<br><small style="color:#9a9aa5">${v.segments.length} parca, ${kept} tutulan</small></span>`;
-    const controls = document.createElement('span');
-    controls.innerHTML = `
-      <button onclick="moveVideo('${v.id}','up')">↑</button>
-      <button onclick="moveVideo('${v.id}','down')">↓</button>
-      <button class="danger" onclick="removeVideo('${v.id}')">Sil</button>`;
-    li.appendChild(controls);
-    ul.appendChild(li);
-  });
-}
-
-function currentVideo() {
-  return currentState.videos.find(v => v.id === activeId);
-}
-
-let selectedSeg = null;
-
-function fmt(t) { const m = Math.floor(t / 60); const s = t - m * 60; return m + ':' + s.toFixed(1).padStart(4, '0'); }
+function fmt(t) { t = Math.max(0, t || 0); const m = Math.floor(t / 60); const s = t - m * 60; return m + ':' + s.toFixed(1).padStart(4, '0'); }
 function parseTime(str) {
   str = String(str).trim().replace(',', '.');
   if (str.includes(':')) { const p = str.split(':'); return parseFloat(p[0]) * 60 + parseFloat(p[1]); }
   return parseFloat(str);
 }
-
-function renderPlayer() {
-  const area = document.getElementById('playerArea');
-  const v = currentVideo();
-  selectedSeg = null;
-  if (!v) {
-    area.innerHTML = '<div class="empty">Once sol taraftan bir video ekleyip listeden secin.</div>';
-    return;
-  }
-  area.innerHTML = `
-    <video id="player" src="/video/${v.id}" controls></video>
-    <div class="timeline-wrap">
-      <div class="timeline" id="timeline"></div>
-      <div class="splitbar">
-        <input id="splitTime" placeholder="saniye: 45 ya da 1:30">
-        <button class="primary" onclick="splitFromInput()">Bu saniyede kes</button>
-        <button onclick="splitFromPlayer()">Oynatma konumunda kes (S)</button>
-      </div>
-      <div class="hint" style="margin-top:6px">Zaman cizelgesine tiklayarak konuma git. Yesil parca birlestirmede kalir, kirmizi parca atlanir, 🔇 isaretli parcanin sesi kapatilir.</div>
-      <div id="segList"></div>
-    </div>
-  `;
-  drawEditor(v);
-  const player = document.getElementById('player');
-  player.onloadedmetadata = () => drawEditor(currentVideo());
-  player.ontimeupdate = () => onTimeUpdate();
+function setStatus(msg) { $('statusbar').textContent = msg; }
+function cur() { return currentState.videos.find(v => v.id === activeId); }
+function segAt(v, t) {
+  for (let i = 0; i < v.segments.length; i++) { const s = v.segments[i]; if (t >= s.start && t < s.end) return i; }
+  return v.segments.length - 1;
 }
 
-function drawEditor(v) { if (!v) return; drawTimeline(v); drawSegList(v); }
+async function api(url, body) {
+  const opt = { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body || {}) };
+  const res = await fetch(url, opt);
+  return res.json();
+}
 
-function drawTimeline(v) {
-  const tl = document.getElementById('timeline');
-  if (!tl) return;
-  tl.innerHTML = '<div class="playhead" id="playhead" style="left:0"></div>';
-  const dur = v.duration || 1;
-  v.segments.forEach((seg, idx) => {
-    const div = document.createElement('div');
-    div.className = 'seg ' + (seg.keep ? 'keep' : 'removed') + (idx === selectedSeg ? ' sel' : '');
-    div.style.left = (seg.start / dur) * 100 + '%';
-    div.style.width = ((seg.end - seg.start) / dur) * 100 + '%';
-    div.textContent = (idx + 1) + (seg.mute ? ' 🔇' : '');
-    div.title = `${fmt(seg.start)} - ${fmt(seg.end)}`;
-    div.onclick = (e) => {
-      const rect = tl.getBoundingClientRect();
-      const t = ((e.clientX - rect.left) / rect.width) * dur;
-      const player = document.getElementById('player');
-      if (player) player.currentTime = t;
-      selectedSeg = idx;
-      drawEditor(currentVideo());
+/* ---------- çizim ---------- */
+function drawAll() { renderList(); renderStage(); drawTimeline(); drawCurrent(); drawSegList(); }
+
+function renderList() {
+  const ul = $('videoList'); ul.innerHTML = '';
+  currentState.videos.forEach(v => {
+    const li = document.createElement('li');
+    li.className = v.id === activeId ? 'active' : '';
+    const kept = v.segments.filter(s => s.keep).length;
+    li.innerHTML = `<div class="name">${esc(v.name)}</div><small>${fmt(v.duration)} · ${v.segments.length} bölüm, ${kept} tutulan</small>
+      <div class="mini"><button data-a="up">↑</button><button data-a="down">↓</button><button class="danger" data-a="del">Kaldır</button></div>`;
+    li.onclick = (e) => {
+      const a = e.target.dataset && e.target.dataset.a;
+      if (a === 'up' || a === 'down') { e.stopPropagation(); moveVideo(v.id, a); }
+      else if (a === 'del') { e.stopPropagation(); removeVideo(v.id); }
+      else selectVideo(v.id);
     };
-    tl.appendChild(div);
+    ul.appendChild(li);
   });
 }
 
-function drawSegList(v) {
-  const box = document.getElementById('segList');
-  if (!box) return;
-  box.innerHTML = '';
-  v.segments.forEach((seg, idx) => {
-    const row = document.createElement('div');
-    row.className = 'segrow' + (idx === selectedSeg ? ' sel' : '');
-    row.innerHTML = `
-      <b>Bolum ${idx + 1}</b> <span>${fmt(seg.start)} &ndash; ${fmt(seg.end)}</span>
-      <span class="tag ${seg.keep ? 'keep' : 'removed'}">${seg.keep ? 'Tutulur' : 'Silinir'}</span>
-      ${seg.mute ? '<span class="tag mute">🔇 Ses kapali</span>' : ''}
-      <button onclick="playSeg(${idx})">Oynat</button>
-      <button onclick="toggleKeep('${v.id}', ${idx})">${seg.keep ? 'Sil' : 'Geri al'}</button>
-      <button onclick="toggleMute('${v.id}', ${idx})">${seg.mute ? 'Sesi ac' : 'Sesi kapat'}</button>
-      <button onclick="keepOnly('${v.id}', ${idx})">Sadece bunu tut</button>`;
-    box.appendChild(row);
-  });
-}
-
-function playSeg(idx) {
-  const v = currentVideo(); const player = document.getElementById('player');
-  if (!v || !player) return;
-  selectedSeg = idx;
-  player.currentTime = v.segments[idx].start;
-  player.play();
-  drawEditor(v);
-}
-
-function onTimeUpdate() {
-  const v = currentVideo();
-  const player = document.getElementById('player');
-  const ph = document.getElementById('playhead');
-  if (!v || !player) return;
-  if (ph && v.duration) ph.style.left = (player.currentTime / v.duration) * 100 + '%';
-  const seg = v.segments.find(s => player.currentTime >= s.start && player.currentTime < s.end);
-  player.muted = !!(seg && seg.mute);
-}
-
-async function addFiles() {
-  setStatus('Dosya secme penceresi aciliyor (baska bir pencerede acilmis olabilir, kontrol et)...');
-  const res = await fetch('/api/add_files', { method: 'POST' });
-  const data = await res.json();
-  if (!data.ok) { alert(data.error || 'Hata'); }
-  currentState = data.state || currentState;
-  if (!activeId && currentState.videos && currentState.videos.length) {
-    activeId = currentState.videos[currentState.videos.length - 1].id;
+function renderStage() {
+  const v = cur();
+  $('playBtn').disabled = !v; $('cutBtn').disabled = !v;
+  if (!v) { $('overlay').textContent = 'Soldan bir video ekle ve listeden seç.'; $('overlay').style.display = 'flex'; if (loadedId) { player.removeAttribute('src'); player.load(); loadedId = null; } return; }
+  if (loadedId !== v.id) {
+    loadedId = v.id; lastIdx = -1;
+    $('overlay').style.display = 'none';
+    player.src = '/video/' + v.id;
+    player.playbackRate = parseFloat($('speed').value);
   }
-  renderList(); renderPlayer(); renderStatus();
 }
 
+function drawTimeline() {
+  const v = cur(); const box = $('segs'); const ruler = $('ruler');
+  box.innerHTML = ''; ruler.innerHTML = '';
+  if (!v) return;
+  const dur = v.duration || 1;
+  const ci = segAt(v, player.currentTime || 0);
+  v.segments.forEach((seg, idx) => {
+    const d = document.createElement('div');
+    d.className = 'seg ' + (seg.keep ? 'keep' : 'removed') + (idx === ci ? ' current' : '');
+    d.style.left = (seg.start / dur * 100) + '%';
+    d.style.width = ((seg.end - seg.start) / dur * 100) + '%';
+    d.textContent = (seg.keep ? '' : '✕ ') + (idx + 1) + (seg.mute ? ' 🔇' : '');
+    box.appendChild(d);
+  });
+  const steps = [1,2,5,10,15,30,60,120,300,600,1200,1800,3600];
+  let step = steps.find(s => dur / s <= 12) || 3600;
+  for (let t = 0; t <= dur + 0.001; t += step) {
+    const sp = document.createElement('span'); sp.style.left = (t / dur * 100) + '%'; sp.textContent = fmt(t).replace(/\.0$/, '');
+    ruler.appendChild(sp);
+    const tick = document.createElement('i'); tick.style.left = (t / dur * 100) + '%'; ruler.appendChild(tick);
+  }
+}
+
+function drawCurrent() {
+  const v = cur(); const p = $('currentPanel');
+  if (!v) { p.innerHTML = ''; return; }
+  const i = segAt(v, player.currentTime || 0); const s = v.segments[i];
+  p.innerHTML = `<b>Şu anki bölüm: ${i + 1}</b> <span>${fmt(s.start)} – ${fmt(s.end)}</span>
+    <span class="tag ${s.keep ? 'keep' : 'removed'}">${s.keep ? 'Tutulur' : 'Silinir'}</span>
+    ${s.mute ? '<span class="tag mute">🔇 Ses kapalı</span>' : ''}
+    <button onclick="toggleKeep(${i})">${s.keep ? 'Sil (Del)' : 'Geri al (Del)'}</button>
+    <button onclick="toggleMute(${i})">${s.mute ? 'Sesi aç (M)' : 'Sesi kapat (M)'}</button>
+    <button onclick="keepOnly(${i})">Sadece bunu tut</button>
+    ${i > 0 ? `<button onclick="joinPrev(${i})">Kesimi kaldır (öncekiyle birleştir)</button>` : ''}`;
+}
+
+function drawSegList() {
+  const v = cur(); const box = $('segList'); box.innerHTML = '';
+  if (!v) return;
+  const ci = segAt(v, player.currentTime || 0);
+  v.segments.forEach((s, i) => {
+    const r = document.createElement('div');
+    r.className = 'segrow' + (i === ci ? ' current' : '');
+    r.innerHTML = `<b>Bölüm ${i + 1}</b> <span>${fmt(s.start)} – ${fmt(s.end)}</span>
+      <span class="tag ${s.keep ? 'keep' : 'removed'}">${s.keep ? 'Tutulur' : 'Silinir'}</span>${s.mute ? '<span class="tag mute">🔇</span>' : ''}
+      <button onclick="playSeg(${i})">Oynat</button>
+      <button onclick="toggleKeep(${i})">${s.keep ? 'Sil' : 'Geri al'}</button>
+      <button onclick="toggleMute(${i})">${s.mute ? 'Sesi aç' : 'Sesi kapat'}</button>
+      <button onclick="keepOnly(${i})">Sadece bunu tut</button>`;
+    box.appendChild(r);
+  });
+}
+
+/* ---------- oynatıcı ---------- */
+function togglePlay() { if (!cur()) return; if (player.paused) player.play().catch(() => {}); else player.pause(); }
+function seekBy(d) { const v = cur(); if (!v) return; player.currentTime = Math.min(Math.max(0, player.currentTime + d), v.duration); }
+function playSeg(i) { const v = cur(); if (!v) return; player.currentTime = v.segments[i].start; player.play().catch(() => {}); }
+player.addEventListener('play', () => $('playBtn').textContent = '⏸ Durdur');
+player.addEventListener('pause', () => $('playBtn').textContent = '▶ Oynat');
+player.addEventListener('click', togglePlay);
+player.addEventListener('error', async () => {
+  const v = cur(); if (!v || triedProxy.has(v.id)) return;
+  triedProxy.add(v.id);
+  $('overlay').style.display = 'flex';
+  $('overlay').textContent = 'Tarayıcı bu videoyu doğrudan oynatamıyor. Önizleme hazırlanıyor, birkaç saniye bekle… (Birleştirme orijinal videodan yapılır, kalite etkilenmez.)';
+  const r = await api('/api/make_preview', { id: v.id });
+  if (r.ok) { $('overlay').style.display = 'none'; player.src = '/video/' + v.id + '?p=' + Date.now(); }
+  else $('overlay').textContent = 'Önizleme hazırlanamadı: ' + (r.error || 'bilinmeyen hata');
+});
+
+function loop() {
+  const v = cur();
+  if (v && loadedId === v.id) {
+    const t = player.currentTime || 0;
+    $('playhead').style.left = Math.min(100, t / v.duration * 100) + '%';
+    $('timeLabel').textContent = fmt(t) + ' / ' + fmt(v.duration);
+    const i = segAt(v, t);
+    if (i !== lastIdx) { lastIdx = i; drawTimeline(); drawCurrent(); drawSegList(); }
+    const seg = v.segments[i];
+    player.muted = !!seg.mute;
+    if (!player.paused && !seg.keep && $('skipRemoved').checked) {
+      const next = v.segments.findIndex((s, j) => j > i && s.keep);
+      if (next >= 0) player.currentTime = v.segments[next].start; else player.pause();
+    }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* zaman çizelgesinde tıkla / sürükle */
+let dragging = false, wasPlaying = false;
+function seekFromEvent(e) {
+  const v = cur(); if (!v) return;
+  const rect = $('tl').getBoundingClientRect();
+  const x = Math.min(Math.max(0, e.clientX - rect.left), rect.width);
+  player.currentTime = (x / rect.width) * v.duration;
+}
+$('tl').addEventListener('mousedown', (e) => { if (!cur()) return; dragging = true; wasPlaying = !player.paused; player.pause(); seekFromEvent(e); e.preventDefault(); });
+window.addEventListener('mousemove', (e) => { if (dragging) seekFromEvent(e); });
+window.addEventListener('mouseup', () => { if (dragging) { dragging = false; if (wasPlaying) player.play().catch(() => {}); } });
+
+/* ---------- işlemler ---------- */
+async function afterState(data) { currentState = data; lastIdx = -1; drawAll(); }
+async function toggleKeep(i) { const v = cur(); if (v) afterState(await api('/api/toggle_keep', { id: v.id, seg_index: i })); }
+async function toggleMute(i) { const v = cur(); if (v) afterState(await api('/api/toggle_mute', { id: v.id, seg_index: i })); }
+async function keepOnly(i) { const v = cur(); if (v) afterState(await api('/api/keep_only', { id: v.id, seg_index: i })); }
+async function joinPrev(i) { const v = cur(); if (v) afterState(await api('/api/join', { id: v.id, seg_index: i })); }
+
+async function splitAt(time) {
+  const v = cur(); if (!v) return;
+  const before = v.segments.length;
+  const data = await api('/api/split', { id: v.id, time });
+  await afterState(data);
+  const after = cur().segments.length;
+  setStatus(after > before ? `✂ ${fmt(time)} noktasından kesildi. Şimdi ${after} bölüm var.` : 'Bu noktada kesilemedi (videonun başı/sonu ya da mevcut bir kesime çok yakın).');
+}
+function cutNow() { splitAt(player.currentTime); }
+function splitFromInput() {
+  const v = cur(); if (!v) return;
+  const t = parseTime($('splitTime').value);
+  if (isNaN(t) || t <= 0 || t >= v.duration) { alert('Geçerli bir saniye gir (0 ile ' + v.duration.toFixed(1) + ' arasında). Örnek: 45 ya da 1:30'); return; }
+  player.currentTime = t; splitAt(t);
+}
+
+async function refresh() { const res = await fetch('/api/state'); currentState = await res.json(); drawAll(); }
+async function addFiles() {
+  setStatus('Dosya seçme penceresi açılıyor (başka bir pencerede açılmış olabilir, kontrol et)…');
+  const data = await api('/api/add_files');
+  if (!data.ok) alert(data.error || 'Hata');
+  if (data.state) currentState = data.state;
+  if (!activeId && currentState.videos.length) activeId = currentState.videos[currentState.videos.length - 1].id;
+  drawAll(); setStatus('Hazır.');
+}
 async function uploadFiles(fileList) {
   if (!fileList || !fileList.length) return;
-  const formData = new FormData();
-  for (const f of fileList) formData.append('files', f);
-  setStatus(`${fileList.length} video yukleniyor, lutfen bekleyin...`);
+  const fd = new FormData(); for (const f of fileList) fd.append('files', f);
+  setStatus(fileList.length + ' video yükleniyor, lütfen bekle…');
   try {
-    const res = await fetch('/api/upload', { method: 'POST', body: formData });
+    const res = await fetch('/api/upload', { method: 'POST', body: fd });
     const data = await res.json();
     if (data.errors && data.errors.length) alert(data.errors.join('\n'));
     currentState = data.state || currentState;
-    if (!activeId && currentState.videos && currentState.videos.length) {
-      activeId = currentState.videos[currentState.videos.length - 1].id;
-    }
-    renderList(); renderPlayer(); renderStatus();
-  } catch (e) {
-    alert('Yukleme hatasi: ' + e);
-    setStatus('Hazir.');
-  }
+    if (!activeId && currentState.videos.length) activeId = currentState.videos[currentState.videos.length - 1].id;
+    drawAll(); setStatus('Hazır.');
+  } catch (e) { alert('Yükleme hatası: ' + e); setStatus('Hazır.'); }
 }
-
-const dropZone = document.getElementById('dropZone');
-['dragenter', 'dragover'].forEach(evt => {
-  document.addEventListener(evt, (e) => {
-    e.preventDefault();
-    dropZone.classList.add('dragover');
-  });
-});
-['dragleave', 'drop'].forEach(evt => {
-  document.addEventListener(evt, (e) => {
-    e.preventDefault();
-    if (evt === 'drop') {
-      const files = e.dataTransfer && e.dataTransfer.files;
-      uploadFiles(files);
-    }
-    dropZone.classList.remove('dragover');
-  });
-});
-
-async function sortBy(by) {
-  const res = await fetch('/api/sort', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({by}) });
-  currentState = await res.json();
-  renderList(); renderPlayer();
-}
-
-async function moveVideo(id, direction) {
-  const res = await fetch('/api/move', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({id, direction}) });
-  currentState = await res.json();
-  renderList();
-}
-
-async function removeVideo(id) {
-  const res = await fetch('/api/remove', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({id}) });
-  currentState = await res.json();
-  if (activeId === id) activeId = null;
-  renderList(); renderPlayer();
-}
-
-function selectVideo(id) {
-  activeId = id;
-  renderList(); renderPlayer();
-}
-
-async function postState(url, body) {
-  const res = await fetch(url, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-  currentState = await res.json();
-  renderList();
-  drawEditor(currentVideo());
-}
-function toggleKeep(id, segIndex) { return postState('/api/toggle_keep', {id, seg_index: segIndex}); }
-function toggleMute(id, segIndex) { return postState('/api/toggle_mute', {id, seg_index: segIndex}); }
-function keepOnly(id, segIndex) { return postState('/api/keep_only', {id, seg_index: segIndex}); }
-
-async function splitAt(id, time) {
-  const v = currentVideo();
-  const before = v ? v.segments.length : 0;
-  await postState('/api/split', {id, time});
-  const after = currentVideo() ? currentVideo().segments.length : 0;
-  if (after === before) alert('Bu noktada kesilemedi (video siniri ya da mevcut bir kesime cok yakin).');
-}
-function splitFromPlayer() {
-  const v = currentVideo(); const player = document.getElementById('player');
-  if (v && player) splitAt(v.id, player.currentTime);
-}
-function splitFromInput() {
-  const v = currentVideo(); if (!v) return;
-  const t = parseTime(document.getElementById('splitTime').value);
-  if (isNaN(t) || t <= 0 || t >= v.duration) {
-    alert('Gecerli bir saniye gir (0 ile ' + v.duration.toFixed(1) + ' arasinda). Ornek: 45 ya da 1:30');
-    return;
-  }
-  splitAt(v.id, t);
-}
+async function sortBy(by) { currentState = await api('/api/sort', { by }); drawAll(); }
+async function moveVideo(id, direction) { currentState = await api('/api/move', { id, direction }); drawAll(); }
+async function removeVideo(id) { currentState = await api('/api/remove', { id }); if (activeId === id) activeId = null; drawAll(); }
+function selectVideo(id) { activeId = id; drawAll(); }
 
 async function checkCompat() {
-  setStatus('Uyumluluk kontrol ediliyor...');
-  const res = await fetch('/api/check_compat', { method: 'POST' });
-  const data = await res.json();
-  alert(data.report || data.error || 'Bilinmeyen sonuc');
-  setStatus('Hazir.');
+  setStatus('Uyumluluk kontrol ediliyor…');
+  const data = await api('/api/check_compat');
+  alert(data.report || data.error || 'Bilinmeyen sonuç'); setStatus('Hazır.');
 }
-
 async function mergeAll() {
-  setStatus('Cikti konumu seciliyor...');
-  const res = await fetch('/api/merge', { method: 'POST' });
-  const data = await res.json();
-  if (!data.ok) { alert(data.error || 'Hata'); setStatus('Hazir.'); return; }
-  setStatus('Birlestiriliyor, lutfen bekleyin...');
-  pollStatus();
-}
-
-function pollStatus() {
-  const interval = setInterval(async () => {
-    const res = await fetch('/api/status');
-    const s = await res.json();
-    if (!s.busy) {
-      clearInterval(interval);
-      alert(s.message || 'Tamamlandi.');
-    }
-    renderStatus2(s);
+  setStatus('Çıktı konumu seçiliyor…');
+  const data = await api('/api/merge');
+  if (!data.ok) { alert(data.error || 'Hata'); setStatus('Hazır.'); return; }
+  setStatus('Birleştiriliyor, lütfen bekle…');
+  const iv = setInterval(async () => {
+    const s = await (await fetch('/api/status')).json();
+    setStatus(s.message || 'İşlem yapılıyor…');
+    if (!s.busy) { clearInterval(iv); alert(s.message || 'Tamamlandı.'); }
   }, 1000);
 }
-function renderStatus2(s) { document.getElementById('statusbar').textContent = s.message || (s.busy ? 'Islem yapiliyor...' : 'Hazir.'); }
-function setStatus(msg) { document.getElementById('statusbar').textContent = msg; }
 
+/* sürükle-bırak */
+['dragenter', 'dragover'].forEach(evt => document.addEventListener(evt, (e) => { e.preventDefault(); $('dropZone').classList.add('dragover'); }));
+['dragleave', 'drop'].forEach(evt => document.addEventListener(evt, (e) => {
+  e.preventDefault();
+  if (evt === 'drop') uploadFiles(e.dataTransfer && e.dataTransfer.files);
+  $('dropZone').classList.remove('dragover');
+}));
+
+/* klavye */
+document.addEventListener('click', (e) => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
 document.addEventListener('keydown', (e) => {
   const tag = (e.target && e.target.tagName) || '';
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-  if (e.key === 's' || e.key === 'S') {
-    e.preventDefault();
-    splitFromPlayer();
-  }
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const v = cur(); if (!v) return;
+  const k = e.key;
+  if (e.code === 'Space' || k === ' ') { e.preventDefault(); togglePlay(); }
+  else if (e.code === 'KeyS' || k === 's' || k === 'S') { e.preventDefault(); cutNow(); }
+  else if (k === 'ArrowLeft') { e.preventDefault(); seekBy(e.shiftKey ? -5 : -1); }
+  else if (k === 'ArrowRight') { e.preventDefault(); seekBy(e.shiftKey ? 5 : 1); }
+  else if (k === ',') { e.preventDefault(); player.pause(); seekBy(-0.04); }
+  else if (k === '.') { e.preventDefault(); player.pause(); seekBy(0.04); }
+  else if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); toggleKeep(segAt(v, player.currentTime)); }
+  else if (e.code === 'KeyM' || k === 'm' || k === 'M') { e.preventDefault(); toggleMute(segAt(v, player.currentTime)); }
+  else if (k === 'Home') { e.preventDefault(); player.currentTime = 0; }
+  else if (k === 'End') { e.preventDefault(); player.currentTime = v.duration; }
 });
 
 refresh();
-setInterval(async () => { try { const r = await fetch('/api/status'); renderStatus2(await r.json()); } catch (e) {} }, 4000);
 </script>
 </body>
 </html>

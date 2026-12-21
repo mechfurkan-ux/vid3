@@ -65,6 +65,25 @@ atlayip geri kalanini kayipsiz birlestirsin.
   (oynaticida da o bolumde ses kisilir). Sesi kapatilan bolumler de kare-hassas
   kesim gibi kisa sureligine yeniden encode edilir.
 
+
+## Klavye kisayollari
+
+| Tus | Ne yapar |
+|---|---|
+| Bosluk | Oynat / durdur |
+| S | Bulundugun yerden kes |
+| Sol / Sag ok | 1 sn geri / ileri (Shift ile 5 sn) |
+| , ve . | Tek kare geri / ileri |
+| Del | Bulundugun bolumu sil / geri al |
+| M | Bulundugun bolumun sesini kapat / ac |
+| Home / End | Basa / sona git |
+
+Zaman cizelgesine tiklayarak ya da surukleyerek istedigin ana gidebilirsin.
+"Silinenleri atla" acikken onizleme, sildigin bolumleri atlayarak sonucun
+nasil olacagini gosterir. Tarayicinin oynatamadigi videolar (ornegin HEVC/MKV)
+icin program otomatik hafif bir onizleme kopyasi uretir; birlestirme yine
+orijinal dosyadan yapilir.
+
 ## Notlar / sinirlamalar
 
 - "S" ile kesim yaptigin videolarin o parcalari kisa sureligine yeniden
